@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     DeltaSink, ProviderError, Request, StreamDelta, apply_auth, finish_tool_call, merge_extra_body, normalize_messages,
-    same_model, send, sse, v1_url,
+    post_stream, same_model, send, sse, v1_url,
 };
 use crate::config::{CacheRetention, Model, Reasoning, ThinkingLevel};
 use crate::message::{AssistantMessage, ContentBlock, Message, StopReason};
@@ -376,16 +376,14 @@ fn handle_event(
 
 pub(super) async fn stream(
     client: &reqwest::Client,
-    request: &Request<'_>,
+    model: &Model,
+    body: Vec<u8>,
     api_key: &str,
     out: &mut AssistantMessage,
     on_delta: &mut DeltaSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), ProviderError> {
-    let body = build_body(request);
-    let builder =
-        client.post(v1_url(&request.model.base_url, "messages")).header("accept", "text/event-stream").json(&body);
-    let builder = apply_auth(builder, request.model, api_key)?;
+    let builder = apply_auth(post_stream(client, v1_url(&model.base_url, "messages"), body), model, api_key)?;
     let response = send(builder, cancel).await?;
 
     let mut state = BlockState::default();
@@ -438,6 +436,7 @@ mod tests {
             tools: &[],
             thinking: ThinkingLevel::Off,
             max_tokens: None,
+            max_request_bytes: None,
             cache_retention: Some(CacheRetention::Short),
         };
         let body = build_body(&request);
@@ -465,6 +464,7 @@ mod tests {
             tools: &[],
             thinking: ThinkingLevel::High,
             max_tokens: None,
+            max_request_bytes: None,
             cache_retention: Some(CacheRetention::Long),
         };
         let body = build_body(&request);
@@ -554,6 +554,7 @@ mod tests {
             tools: &[],
             thinking: ThinkingLevel::High,
             max_tokens: None,
+            max_request_bytes: None,
             cache_retention: Some(CacheRetention::Long),
         };
         let body = build_body(&request);

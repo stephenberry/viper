@@ -10,11 +10,11 @@ use crate::tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, 
 const OPEN_PREFIX: &str = "<file name=\"";
 const CLOSE: &str = "\n</file>";
 
-/// The content block attaching the file at `path`, called `name` for the model: the image, or the
-/// text in a `<file>` element, cut to the read tool's limits.
-pub fn attach(path: &Path, name: &str) -> Result<ContentBlock> {
+/// The content block attaching the file at `path`, called `name` for the model: the image, of at
+/// most `max_image_bytes` encoded, or the text in a `<file>` element, cut to the read tool's limits.
+pub fn attach(path: &Path, name: &str, max_image_bytes: usize) -> Result<ContentBlock> {
     if crate::images::is_image_file(path) {
-        return Ok(crate::images::load_file(path)?.block);
+        return Ok(crate::images::load_file(path, max_image_bytes)?.block);
     }
     let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
@@ -41,7 +41,7 @@ pub fn attach(path: &Path, name: &str) -> Result<ContentBlock> {
 
 /// The files that `@path` words in `text` name, relative to `cwd`, attached once each. Other `@`
 /// words, such as directories and handles, stay plain text.
-pub fn attachments(text: &str, cwd: &Path) -> Result<Vec<ContentBlock>> {
+pub fn attachments(text: &str, cwd: &Path, max_image_bytes: usize) -> Result<Vec<ContentBlock>> {
     let mut attached: Vec<PathBuf> = Vec::new();
     let mut blocks = Vec::new();
     for word in text.split_whitespace() {
@@ -49,7 +49,7 @@ pub fn attachments(text: &str, cwd: &Path) -> Result<Vec<ContentBlock>> {
             continue;
         };
         if !attached.contains(&path) {
-            blocks.push(attach(&path, name)?);
+            blocks.push(attach(&path, name, max_image_bytes)?);
             attached.push(path);
         }
     }
@@ -96,14 +96,14 @@ mod tests {
         std::fs::write(dir.path().join("notes.md"), "notes").unwrap();
 
         let text = "Compare @src/main.rs with @notes.md. Ask @someone, see @src, then @src/main.rs again";
-        let blocks = attachments(text, dir.path()).unwrap();
+        let blocks = attachments(text, dir.path(), usize::MAX).unwrap();
         assert_eq!(
             texts(&blocks),
             ["<file name=\"src/main.rs\">\nfn main() {}\n</file>", "<file name=\"notes.md\">\nnotes\n</file>"]
         );
         assert_eq!(attachment_name(&texts(&blocks)[0]), Some("src/main.rs"));
         assert_eq!(attachment_name("<file name=\"x\"> typed by hand"), None);
-        assert!(attachments("no mentions here, me@example.com", dir.path()).unwrap().is_empty());
+        assert!(attachments("no mentions here, me@example.com", dir.path(), usize::MAX).unwrap().is_empty());
     }
 
     #[test]
@@ -111,7 +111,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lines: Vec<String> = (1..=3000).map(|i| format!("line {i}")).collect();
         std::fs::write(dir.path().join("long.txt"), lines.join("\n")).unwrap();
-        let block = attach(&dir.path().join("long.txt"), "long.txt").unwrap();
+        let block = attach(&dir.path().join("long.txt"), "long.txt", usize::MAX).unwrap();
         let text = &texts(&[block])[0];
         assert!(text.contains("line 2000\n\n[Showing lines 1-2000 of 3000. Use the read tool with offset=2001"));
         assert!(!text.contains("line 2001"));

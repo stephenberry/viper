@@ -26,7 +26,7 @@ use crate::message::{
     UserMessage, now_ms,
 };
 use crate::prompt_cache;
-use crate::provider::{self, ErrorKind, Request, StreamDelta, ToolSpec};
+use crate::provider::{self, ErrorKind, ProviderError, Request, StreamDelta, ToolSpec};
 use crate::session::{Entry, SessionStore, UsageKind, iso_now, new_entry_id};
 use crate::tools::{ShellConfig, Tool, ToolContext, ToolOutput, UpdateFn};
 
@@ -40,6 +40,8 @@ pub enum CompactionReason {
     Manual,
     Threshold,
     Overflow,
+    /// The provider rejected a request with no images left to omit as too large.
+    RequestTooLarge,
 }
 
 /// Events emitted while the agent works. Serialized as the JSON/RPC event stream.
@@ -96,6 +98,12 @@ pub enum AgentEvent {
         attempt: u32,
         max_attempts: u32,
         delay_ms: u64,
+        error_message: String,
+    },
+    /// The provider rejected a request as too large (HTTP 413). Its requests are now kept under
+    /// `limit_bytes` by omitting older images, and the request is retried.
+    RequestSizeRetry {
+        limit_bytes: usize,
         error_message: String,
     },
     /// A queued steering or follow-up message was consumed into the conversation.
@@ -156,6 +164,9 @@ struct State {
     auto_retry: bool,
     /// Lifetime of the cache breakpoints in model requests, from settings and `/cache`.
     cache_retention: CacheRetention,
+    /// Request size limits learned from providers that rejected a request as too large, by
+    /// provider. Each is below the size of a request the provider rejected.
+    request_limits: BTreeMap<String, usize>,
     /// Replaces the cache lifetime and refresh delay of the configured retention.
     #[cfg(test)]
     cache_timing: Option<prompt_cache::Timing>,
@@ -167,6 +178,7 @@ struct SentRequest {
     thinking: ThinkingLevel,
     messages: Vec<Message>,
     retention: CacheRetention,
+    max_request_bytes: Option<usize>,
     /// When the request was sent, so when its cache entry was written or last read.
     started: Instant,
 }
@@ -252,6 +264,7 @@ impl Agent {
                 .collect(),
             auto_retry: setup.settings.retry.enabled,
             cache_retention: setup.settings.cache_retention,
+            request_limits: BTreeMap::new(),
             registry: Arc::new(registry),
             model,
             thinking,
@@ -721,7 +734,7 @@ impl Agent {
         self.emit(AgentEvent::AgentStart);
         let mut new_messages = Vec::new();
         let mut pending = initial;
-        let mut recovered_overflow = false;
+        let mut compacted_to_retry = false;
 
         loop {
             for message in pending.drain(..) {
@@ -738,17 +751,40 @@ impl Agent {
 
             self.emit(AgentEvent::TurnStart);
             let (assistant, error, sent) = self.stream_response(&cancel).await;
-            let overflow = error == Some(ErrorKind::ContextOverflow);
+            // Why the conversation must be compacted before the request can succeed, if it must.
+            let mut compact_for =
+                error.as_ref().filter(|err| err.kind == ErrorKind::ContextOverflow).map(|_| CompactionReason::Overflow);
+            // A request too large for the provider is retried under a lower limit while it
+            // carries images to omit, and otherwise handled like a context overflow. The retries
+            // end: each limit is below the size just rejected, so each retry omits more images.
+            let mut size_retry = None;
+            if let Some(err) = error.as_ref().filter(|err| err.kind == ErrorKind::RequestTooLarge) {
+                let limit = err.rejected.map(|rejected| self.learn_request_limit(&sent.model, rejected.bytes));
+                let has_images = err.rejected.is_some_and(|rejected| rejected.images > 0);
+                match limit {
+                    Some(limit_bytes) if has_images => {
+                        size_retry =
+                            Some(AgentEvent::RequestSizeRetry { limit_bytes, error_message: err.message.clone() });
+                    }
+                    _ => compact_for = Some(CompactionReason::RequestTooLarge),
+                }
+            }
             let message = Message::Assistant(assistant.clone());
             self.append_message(message.clone());
             self.emit(AgentEvent::MessageEnd { message: message.clone() });
             new_messages.push(message.clone());
 
-            if overflow && !recovered_overflow && self.state().auto_compaction {
-                // Compact and retry the request once.
-                recovered_overflow = true;
+            if let Some(event) = size_retry {
                 self.emit(AgentEvent::TurnEnd { message, tool_results: Vec::new() });
-                if self.compact_inner(CompactionReason::Overflow, None, &cancel).await.is_ok() {
+                self.emit(event);
+                continue;
+            }
+
+            if let Some(reason) = compact_for.filter(|_| !compacted_to_retry && self.state().auto_compaction) {
+                // Compact and retry the request once.
+                compacted_to_retry = true;
+                self.emit(AgentEvent::TurnEnd { message, tool_results: Vec::new() });
+                if self.compact_inner(reason, None, &cancel).await.is_ok() {
                     continue;
                 }
                 break;
@@ -807,6 +843,7 @@ impl Agent {
         thinking: ThinkingLevel,
         messages: &'a [Message],
         retention: CacheRetention,
+        max_request_bytes: Option<usize>,
     ) -> Request<'a> {
         Request {
             model,
@@ -815,21 +852,59 @@ impl Agent {
             tools: &self.inner.tool_specs,
             thinking,
             max_tokens: None,
+            max_request_bytes,
             cache_retention: Some(retention),
         }
+    }
+
+    /// The largest request `model`'s provider accepts, as configured or learned from a rejection.
+    fn request_limit(state: &State, model: &Model) -> Option<usize> {
+        let configured = model.max_request_bytes.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+        let learned = state.request_limits.get(&model.provider).copied();
+        configured.into_iter().chain(learned).min()
+    }
+
+    /// Record that `model`'s provider rejected a request of `rejected_bytes` as too large, and
+    /// return the limit its requests are now kept under.
+    fn learn_request_limit(&self, model: &Model, rejected_bytes: usize) -> usize {
+        // The real limit is unknown; a quarter less approaches it in a few retries without
+        // giving up much more of the conversation's images than it must.
+        let limit = rejected_bytes / 4 * 3;
+        let mut state = self.state();
+        let learned = state.request_limits.entry(model.provider.clone()).or_insert(limit);
+        *learned = (*learned).min(limit);
+        *learned
+    }
+
+    /// The largest encoded image to attach for the current model, so that one image leaves room in
+    /// a request for the rest of the conversation.
+    pub fn max_image_bytes(&self) -> usize {
+        let state = self.state();
+        crate::images::max_encoded_bytes(Self::request_limit(&state, &state.model))
     }
 
     /// Stream one assistant response, retrying transient failures that happen before any
     /// content arrives. Failures are encoded in the returned message, with their kind beside it,
     /// and the request is returned as sent.
-    async fn stream_response(&self, cancel: &CancellationToken) -> (AssistantMessage, Option<ErrorKind>, SentRequest) {
-        let (model, thinking, messages, auto_retry, retention) = {
+    async fn stream_response(
+        &self,
+        cancel: &CancellationToken,
+    ) -> (AssistantMessage, Option<ProviderError>, SentRequest) {
+        let (model, thinking, messages, auto_retry, retention, max_request_bytes) = {
             let state = self.state();
-            (state.model.clone(), state.thinking, state.messages.clone(), state.auto_retry, state.cache_retention)
+            let limit = Self::request_limit(&state, &state.model);
+            (
+                state.model.clone(),
+                state.thinking,
+                state.messages.clone(),
+                state.auto_retry,
+                state.cache_retention,
+                limit,
+            )
         };
         let retry = &self.inner.setup.settings.retry;
         let max_retries = if auto_retry { retry.max_retries } else { 0 };
-        let request = self.request(&model, thinking, &messages, retention);
+        let request = self.request(&model, thinking, &messages, retention, max_request_bytes);
 
         let mut message = provider::new_assistant_message(&model, thinking);
         self.emit(AgentEvent::MessageStart { message: Message::Assistant(message.clone()) });
@@ -870,14 +945,14 @@ impl Agent {
                 }
                 Err(err) => {
                     message.stop_reason = StopReason::Error;
-                    message.error_message = Some(err.message);
-                    break Some(err.kind);
+                    message.error_message = Some(err.message.clone());
+                    break Some(err);
                 }
             }
         };
         message.timestamp = now_ms() - started.elapsed().as_millis() as i64;
         message.duration_ms = Some(started.elapsed().as_millis() as u64);
-        let sent = SentRequest { model, thinking, messages, retention, started };
+        let sent = SentRequest { model, thinking, messages, retention, max_request_bytes, started };
         (message, error, sent)
     }
 
@@ -929,8 +1004,10 @@ impl Agent {
     /// Repeat `sent` with a one-token output limit, which reads its cached prefix and so renews
     /// the cache. Records the cost in the session; returns whether the request succeeded.
     async fn refresh_cache(&self, sent: &SentRequest, cancel: &CancellationToken) -> bool {
-        let request =
-            Request { max_tokens: Some(1), ..self.request(&sent.model, sent.thinking, &sent.messages, sent.retention) };
+        let request = Request {
+            max_tokens: Some(1),
+            ..self.request(&sent.model, sent.thinking, &sent.messages, sent.retention, sent.max_request_bytes)
+        };
         let mut response = provider::new_assistant_message(&sent.model, sent.thinking);
         let result = provider::stream(&self.inner.client, &request, &mut response, &mut |_, _| {}, cancel).await;
         if result.is_err() || matches!(response.stop_reason, StopReason::Error | StopReason::Aborted) {
@@ -962,6 +1039,7 @@ impl Agent {
             cwd: self.inner.setup.cwd.clone(),
             cancel: cancel.clone(),
             shell: self.inner.shell.clone(),
+            max_image_bytes: self.max_image_bytes(),
         });
         let truncated = assistant.stop_reason == StopReason::Length;
 
@@ -1068,7 +1146,7 @@ impl Agent {
 
     async fn do_compact(&self, instructions: Option<&str>, cancel: &CancellationToken) -> Result<CompactionResult> {
         let settings = &self.inner.setup.settings.compaction;
-        let (model, thinking, retention, plan) = {
+        let (model, thinking, retention, max_request_bytes, plan) = {
             let state = self.state();
             let items = state.session.context();
             let previous_details = state.session.entries().iter().rev().find_map(|e| match e {
@@ -1076,7 +1154,8 @@ impl Agent {
                 _ => None,
             });
             let plan = compaction::plan(&items, settings.keep_recent_tokens, previous_details.flatten().as_ref());
-            (state.model.clone(), state.thinking, state.cache_retention, plan)
+            let limit = Self::request_limit(&state, &state.model);
+            (state.model.clone(), state.thinking, state.cache_retention, limit, plan)
         };
         let plan = plan.ok_or_else(|| {
             anyhow!(
@@ -1085,7 +1164,7 @@ impl Agent {
                 settings.keep_recent_tokens
             )
         })?;
-        let conversation = self.request(&model, thinking, &plan.messages, retention);
+        let conversation = self.request(&model, thinking, &plan.messages, retention, max_request_bytes);
         let result = compaction::summarize(&self.inner.client, conversation, &plan, instructions, cancel)
             .await
             .map_err(|err| anyhow!(err.message))?;
@@ -1628,6 +1707,124 @@ mod tests {
             retried |= matches!(event, AgentEvent::AutoRetryStart { attempt: 1, .. });
         }
         assert!(retried);
+    }
+
+    #[tokio::test]
+    async fn requests_too_large_for_the_provider_omit_older_images() {
+        // About 1.4MB of PNG, sent as about 1.9MB of base64.
+        let dir = tempfile::tempdir().unwrap();
+        save_noise(&dir.path().join("noise.png"), 700, 7);
+        let server = MockServer::start(vec![
+            anthropic_tool_calls(&[("t1", "read", json!({"path": "noise.png"}))]),
+            MockResponse::error(413, crate::testing::NGINX_413),
+            anthropic_text("it was omitted"),
+            anthropic_tool_calls(&[("t2", "read", json!({"path": "noise.png"}))]),
+            anthropic_text("saw it"),
+        ])
+        .await;
+        let (agent, mut events) = agent(model(&server.url, Api::AnthropicMessages), dir.path());
+        agent.prompt(vec![ContentBlock::text("look")], None).unwrap();
+        agent.wait_idle().await;
+        assert_eq!(agent.last_assistant_text().as_deref(), Some("it was omitted"));
+        agent.prompt(vec![ContentBlock::text("look again")], None).unwrap();
+        agent.wait_idle().await;
+        assert_eq!(agent.last_assistant_text().as_deref(), Some("saw it"));
+
+        let requests = server.requests.lock().unwrap();
+        let size = |index: usize| requests[index].to_string().len();
+        let images = |index: usize| requests[index].to_string().matches(r#""type":"image""#).count();
+        assert_eq!(images(1), 1);
+        let limit = size(1) / 4 * 3;
+        let mut retry = None;
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::RequestSizeRetry { limit_bytes, error_message } = event {
+                retry = Some((limit_bytes, error_message));
+            }
+        }
+        let (limit_bytes, error_message) = retry.expect("no request_size_retry event");
+        assert!(limit_bytes.abs_diff(limit) < 100, "{limit_bytes} vs {limit}");
+        assert!(error_message.starts_with("HTTP 413: Request Entity Too Large (the request was "), "{error_message}");
+        assert!(error_message.ends_with(" with 1 image)"), "{error_message}");
+        // The retry leaves the image out and says how to see it again.
+        assert_eq!(images(2), 0);
+        assert!(requests[2].to_string().contains("Read the file again to see it scaled to fit."));
+        // The image read again is sized to fit beside the rest, and the old one stays out.
+        assert_eq!(images(4), 1);
+        assert!(size(4) < limit_bytes, "{} >= {limit_bytes}", size(4));
+        assert!(requests[4].to_string().contains("to fit the provider's request size limit"));
+        // The session keeps the image as read.
+        let Message::ToolResult(first_read) = &agent.messages()[2] else { panic!("expected the first read") };
+        assert!(matches!(first_read.content[1], ContentBlock::Image { .. }));
+    }
+
+    /// Save a `size`-pixel square PNG of noise, which does not compress.
+    fn save_noise(path: &Path, size: u32, mut seed: u32) {
+        let noise = image::RgbImage::from_fn(size, size, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
+        });
+        noise.save(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sessions_settle_under_a_proxy_size_limit() {
+        // Twelve images of about 210KB of base64 each, read at once behind a 300KB limit: eight
+        // times over, which takes several retries to learn.
+        const LIMIT: usize = 300_000;
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..12).map(|index| format!("{index}.png")).collect();
+        for (seed, name) in names.iter().enumerate() {
+            save_noise(&dir.path().join(name), 230, seed as u32 + 1);
+        }
+        let reads: Vec<(&str, &str, Value)> =
+            names.iter().map(|name| (name.as_str(), "read", json!({"path": name}))).collect();
+        let server = MockServer::start_with_limit(
+            vec![
+                anthropic_tool_calls(&reads),
+                anthropic_text("described"),
+                anthropic_tool_calls(&[("again", "read", json!({"path": "11.png"}))]),
+                anthropic_text("saw it"),
+            ],
+            Some(LIMIT),
+        )
+        .await;
+        let (agent, _events) = agent(model(&server.url, Api::AnthropicMessages), dir.path());
+        agent.prompt(vec![ContentBlock::text("look")], None).unwrap();
+        agent.wait_idle().await;
+        assert_eq!(agent.last_assistant_text().as_deref(), Some("described"));
+        agent.prompt(vec![ContentBlock::text("look at the last one again")], None).unwrap();
+        agent.wait_idle().await;
+        assert_eq!(agent.last_assistant_text().as_deref(), Some("saw it"));
+
+        let requests = server.requests.lock().unwrap();
+        let rejected = requests.iter().filter(|request| request.to_string().len() > LIMIT).count();
+        assert!((5..=12).contains(&rejected), "{rejected} requests rejected");
+        // The image read again made it into the last request.
+        let last = requests.last().unwrap().to_string();
+        assert!(last.len() <= LIMIT);
+        assert_eq!(last.matches(r#""type":"image""#).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn requests_too_large_without_images_compact() {
+        let too_large = r#"{"type":"error","error":{"type":"request_too_large","message":"Request too large"}}"#;
+        let big = "head -c 46000 /dev/zero | tr '\\0' x";
+        let server = MockServer::start(vec![
+            anthropic_tool_call("t1", big),
+            anthropic_text("first"),
+            MockResponse::error(413, too_large),
+            anthropic_text("## Goal\nCompacted"),
+            anthropic_text("second"),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _events) = agent(model(&server.url, Api::AnthropicMessages), dir.path());
+        for text in ["one".to_string(), "b".repeat(100_000)] {
+            agent.prompt(vec![ContentBlock::text(text)], None).unwrap();
+            agent.wait_idle().await;
+        }
+        assert_eq!(agent.last_assistant_text().as_deref(), Some("second"));
+        assert_eq!(roles(&agent.messages()), ["summary", "user", "assistant", "assistant"]);
     }
 
     #[tokio::test]

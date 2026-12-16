@@ -69,6 +69,8 @@ const TEXT_ONLY: &str = "Do not call any tools while writing this checkpoint; re
 
 /// Tool output kept per result when the summarized messages alone overflow the context.
 const CONDENSED_OUTPUT_CHARS: usize = 2000;
+/// Stands in for an image when the summarized messages alone are too large to send.
+const CONDENSED_IMAGE: &str = "[image omitted]";
 
 /// Estimate the tokens the current context occupies: the last successful response's reported
 /// usage plus an estimate for messages added after it.
@@ -221,22 +223,31 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-/// `messages` with tool and command output shortened. The edit breaks the prefix their thinking
-/// blocks were produced with, so those are removed too.
+/// `messages` with tool and command output shortened and images left out. The edit breaks the
+/// prefix their thinking blocks were produced with, so those are removed too.
 fn condense(messages: &[Message]) -> Vec<Message> {
+    fn omit_images(content: &mut [ContentBlock]) {
+        for block in content {
+            if matches!(block, ContentBlock::Image { .. }) {
+                *block = ContentBlock::text(CONDENSED_IMAGE);
+            }
+        }
+    }
     let mut messages = messages.to_vec();
     for message in &mut messages {
         match message {
             Message::Assistant(assistant) => assistant.remove_thinking(),
             Message::ToolResult(result) => {
+                omit_images(&mut result.content);
                 for block in &mut result.content {
                     if let ContentBlock::Text { text } = block {
                         *text = truncate_chars(text, CONDENSED_OUTPUT_CHARS);
                     }
                 }
             }
+            Message::User(user) => omit_images(&mut user.content),
             Message::BashExecution(bash) => bash.output = truncate_chars(&bash.output, CONDENSED_OUTPUT_CHARS),
-            Message::User(_) | Message::CompactionSummary(_) => {}
+            Message::CompactionSummary(_) => {}
         }
     }
     messages
@@ -289,8 +300,9 @@ pub async fn summarize(
     messages.push(Message::User(UserMessage::new(vec![ContentBlock::text(summary_prompt(plan, instructions))])));
     let request = Request { messages: &messages, max_tokens: None, ..conversation };
     let (mut summary, usage) = match generate(client, &request, cancel).await {
-        // The summarized messages alone can overflow, such as after a huge tool result.
-        Err(err) if err.kind == ErrorKind::ContextOverflow => {
+        // The summarized messages alone can overflow, such as after a huge tool result, or be
+        // larger than a proxy in front of the provider accepts, such as with several images.
+        Err(err) if matches!(err.kind, ErrorKind::ContextOverflow | ErrorKind::RequestTooLarge) => {
             let condensed = condense(&messages);
             generate(client, &Request { messages: &condensed, ..request }, cancel).await?
         }
@@ -321,6 +333,27 @@ pub async fn summarize(
 mod tests {
     use super::*;
     use crate::message::ToolResultMessage;
+
+    #[test]
+    fn condensing_leaves_out_images() {
+        let image = || ContentBlock::Image { data: "AAAA".into(), mime_type: "image/png".into() };
+        let messages = vec![
+            Message::User(UserMessage::new(vec![ContentBlock::text("look"), image()])),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "t1".into(),
+                tool_name: "read".into(),
+                content: vec![ContentBlock::text("Read image file [image/png]"), image()],
+                is_error: false,
+                details: None,
+                timestamp: 0,
+                duration_ms: None,
+            }),
+        ];
+        let condensed = condense(&messages);
+        assert_eq!(crate::provider::count_images(&condensed), 0);
+        let Message::ToolResult(result) = &condensed[1] else { panic!() };
+        assert_eq!(result.content[1], ContentBlock::text(CONDENSED_IMAGE));
+    }
 
     fn item(id: &str, message: Message) -> ContextItem {
         ContextItem { entry_id: Some(id.into()), message }

@@ -36,7 +36,7 @@ The built-in `anthropic` provider reads `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_
 }
 ```
 
-Without a `models` list, only `baseUrl`, `apiKey`, `authHeader`, `headers`, and `budgetUrl` apply. Adding a `models` list under `anthropic` replaces the built-in models with the ones listed.
+Without a `models` list, only `baseUrl`, `apiKey`, `authHeader`, `headers`, `budgetUrl`, and `maxRequestBytes` apply. Adding a `models` list under `anthropic` replaces the built-in models with the ones listed.
 
 ## LiteLLM and other providers
 
@@ -73,7 +73,7 @@ Opening the model selector (`/model` or **Ctrl+L**) also syncs, in the backgroun
 
 ### Fields
 
-**Provider:** `baseUrl`, `apiKey`, `api` (`anthropic-messages` or `openai-completions`), `authHeader` (`bearer`, the default for custom providers, or `xapikey`), `headers`, `budgetUrl` (see [Budgets](#budgets)).
+**Provider:** `baseUrl`, `apiKey`, `api` (`anthropic-messages` or `openai-completions`), `authHeader` (`bearer`, the default for custom providers, or `xapikey`), `headers`, `budgetUrl` (see [Budgets](#budgets)), `maxRequestBytes` (see [Request size limits](#request-size-limits)).
 
 **Model:** `id`, `alias`, `name`, `base`, `api`, `contextWindow`, `maxTokens`, `reasoning` (`adaptive`, `effort`, `none`), `thinkingLevels`, `images`, `cost` (`input`, `output`, `cacheRead`, `cacheWrite` in dollars per million tokens, plus an optional `longPrompt` with the same fields and `above`: the prompt length in tokens past which its prices apply to the whole request), `cacheControl`, `eagerInputStreaming`, `headers`, and `extraBody` (fields merged into every request body).
 
@@ -92,6 +92,20 @@ If your gateway reports the budget elsewhere, set `budgetUrl` on its provider: a
 ```
 
 `/budget` checks the current model's provider; `/budget <provider>` checks another.
+
+## Request size limits
+
+A gateway behind a proxy may reject large requests with HTTP 413; nginx, for example, accepts 1 MB by default. Images make requests large, since every request repeats the images read so far. When a provider rejects a request as too large, viper keeps that provider's requests under a lower limit until viper exits: it leaves out images, oldest first, each replaced by a note, and retries until the request is accepted. Images read or attached afterwards, including those sent over RPC, are scaled to at most half the limit. When no images are left to drop, viper compacts the conversation and retries.
+
+If you know the limit, set `maxRequestBytes` on the provider so the first request already fits:
+
+```json
+{
+  "providers": {
+    "litellm": { "baseUrl": "https://litellm.example.com", "maxRequestBytes": 1000000, "models": [] }
+  }
+}
+```
 
 ## Settings
 

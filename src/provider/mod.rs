@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Api, AuthHeader, CacheRetention, Model, ThinkingLevel};
 use crate::message::{AssistantMessage, ContentBlock, Message, StopReason, Usage, now_ms};
+use crate::tools::truncate::format_size;
 
 /// A tool declaration sent to the model.
 #[derive(Debug, Clone, Serialize)]
@@ -34,6 +35,9 @@ pub struct Request<'a> {
     pub thinking: ThinkingLevel,
     /// Overrides the model's default output token limit.
     pub max_tokens: Option<u64>,
+    /// The largest request body, in bytes, the provider accepts. A request over it omits images,
+    /// oldest first, until it fits (see `fit_to_limit`).
+    pub max_request_bytes: Option<usize>,
     /// Lifetime of the cache breakpoints, for models with `cache_control`. `None` marks none, for
     /// requests whose prefix no later request shares, which would pay to write an entry that is
     /// never read.
@@ -66,6 +70,8 @@ pub enum StreamDelta {
 pub enum ErrorKind {
     /// The request exceeded the model's context window.
     ContextOverflow,
+    /// The request body exceeded a size limit of the server or a proxy in front of it (HTTP 413).
+    RequestTooLarge,
     /// Transient failure (rate limit, overload, server error, connection drop).
     Retryable,
     /// Authentication, validation, or other permanent failure.
@@ -77,6 +83,16 @@ pub struct ProviderError {
     pub kind: ErrorKind,
     pub message: String,
     pub retry_after: Option<Duration>,
+    /// The size of the request a `RequestTooLarge` error rejected.
+    pub rejected: Option<RequestSize>,
+}
+
+/// The size of a request body as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestSize {
+    pub bytes: usize,
+    /// Images the request carried.
+    pub images: usize,
 }
 
 impl std::fmt::Display for ProviderError {
@@ -89,25 +105,37 @@ impl std::error::Error for ProviderError {}
 
 impl ProviderError {
     pub fn fatal(message: impl Into<String>) -> Self {
-        Self { kind: ErrorKind::Fatal, message: message.into(), retry_after: None }
+        Self { kind: ErrorKind::Fatal, message: message.into(), retry_after: None, rejected: None }
     }
 
     pub fn retryable(message: impl Into<String>) -> Self {
-        Self { kind: ErrorKind::Retryable, message: message.into(), retry_after: None }
+        Self { kind: ErrorKind::Retryable, message: message.into(), retry_after: None, rejected: None }
     }
 
     /// Classify an HTTP error response.
     fn from_status(status: reqwest::StatusCode, body: &str, retry_after: Option<Duration>) -> Self {
-        let message = format!("HTTP {}: {}", status.as_u16(), extract_error_message(body));
+        let detail = extract_error_message(body);
+        // Proxy error pages repeat the status, as in "413 Request Entity Too Large".
+        let code = status.as_u16().to_string();
+        let detail = detail.strip_prefix(&code).and_then(|rest| rest.strip_prefix(' ')).unwrap_or(&detail);
+        let message = format!("HTTP {code}: {detail}");
         let kind = if is_context_overflow(&message) {
             ErrorKind::ContextOverflow
+        } else if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            // Some providers answer a request over a token rate limit with 413 as well; fewer
+            // tokens, not fewer bytes, is what such a request needs.
+            if message.to_lowercase().contains("token") {
+                ErrorKind::ContextOverflow
+            } else {
+                ErrorKind::RequestTooLarge
+            }
         } else if status.as_u16() == 429 || status.as_u16() == 408 || status.as_u16() == 409 || status.is_server_error()
         {
             ErrorKind::Retryable
         } else {
             ErrorKind::Fatal
         };
-        Self { kind, message, retry_after }
+        Self { kind, message, retry_after, rejected: None }
     }
 
     /// Classify an error reported inside the event stream.
@@ -126,7 +154,7 @@ impl ProviderError {
         } else {
             ErrorKind::Fatal
         };
-        Self { kind, message, retry_after: None }
+        Self { kind, message, retry_after: None, rejected: None }
     }
 }
 
@@ -145,8 +173,21 @@ fn extract_error_message(body: &str) -> String {
             return message.to_string();
         }
     }
+    // Proxies such as nginx answer with an HTML page whose title names the error.
+    if let Some(title) = html_title(body) {
+        return title;
+    }
     let trimmed = body.trim();
     if trimmed.is_empty() { "(empty response body)".to_string() } else { trimmed.chars().take(2000).collect() }
+}
+
+/// The text of the `<title>` element of an HTML page.
+fn html_title(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let start = lower.find("<title>")? + "<title>".len();
+    let end = start + lower[start..].find("</title>")?;
+    let title = body[start..end].trim();
+    (!title.is_empty()).then(|| title.to_string())
 }
 
 /// `path` under the API's `/v1` prefix, which `base_url` may already end with.
@@ -221,13 +262,107 @@ pub async fn stream(
             request.model.provider
         )));
     };
-    let result = match request.model.api {
-        Api::AnthropicMessages => anthropic::stream(client, request, &api_key, out, on_delta, cancel).await,
-        Api::OpenAiCompletions => openai::stream(client, request, &api_key, out, on_delta, cancel).await,
+    let (body, size) = encode_body(request);
+    let model = request.model;
+    let result = match model.api {
+        Api::AnthropicMessages => anthropic::stream(client, model, body, &api_key, out, on_delta, cancel).await,
+        Api::OpenAiCompletions => openai::stream(client, model, body, &api_key, out, on_delta, cancel).await,
     };
+    let result = result.map_err(|mut err| {
+        if err.kind == ErrorKind::RequestTooLarge {
+            let images = match size.images {
+                0 => String::new(),
+                1 => " with 1 image".to_string(),
+                n => format!(" with {n} images"),
+            };
+            err.message = format!("{} (the request was {}{images})", err.message, format_size(size.bytes));
+            err.rejected = Some(size);
+        }
+        err
+    });
     attribute_cache_writes(request, &mut out.usage);
     request.model.compute_cost(&mut out.usage);
     result
+}
+
+fn build_body(request: &Request<'_>) -> Value {
+    match request.model.api {
+        Api::AnthropicMessages => anthropic::build_body(request),
+        Api::OpenAiCompletions => openai::build_body(request),
+    }
+}
+
+fn serialize(body: &Value) -> Vec<u8> {
+    serde_json::to_vec(body).expect("a JSON value always serializes")
+}
+
+/// The request body as sent, within `request.max_request_bytes` when omitting images can bring it
+/// there, and its size.
+fn encode_body(request: &Request<'_>) -> (Vec<u8>, RequestSize) {
+    let sent_images = |messages: &[Message]| if request.model.images { count_images(messages) } else { 0 };
+    let body = serialize(&build_body(request));
+    let fitted = request
+        .max_request_bytes
+        // Models without image support are sent none (see `normalize_messages`).
+        .filter(|limit| request.model.images && body.len() > *limit)
+        .and_then(|limit| fit_to_limit(request.messages, body.len() - limit, limit));
+    let Some(fitted) = fitted else {
+        let size = RequestSize { bytes: body.len(), images: sent_images(request.messages) };
+        return (body, size);
+    };
+    // The result can still be over the limit, when text alone is; the server has the last word.
+    let body = serialize(&build_body(&Request { messages: &fitted, ..*request }));
+    let size = RequestSize { bytes: body.len(), images: sent_images(&fitted) };
+    (body, size)
+}
+
+pub(crate) fn count_images(messages: &[Message]) -> usize {
+    messages.iter().filter_map(input_content).flatten().filter(|b| matches!(b, ContentBlock::Image { .. })).count()
+}
+
+/// The content of the messages that can carry images.
+fn input_content(message: &Message) -> Option<&Vec<ContentBlock>> {
+    match message {
+        Message::User(m) => Some(&m.content),
+        Message::ToolResult(m) => Some(&m.content),
+        _ => None,
+    }
+}
+
+/// `messages` with images replaced by a note, oldest first, until at least `excess` bytes are
+/// saved or no images are left, so a request goes under a server's size limit of `limit` bytes.
+/// `None` when there are no images to omit.
+fn fit_to_limit(messages: &[Message], excess: usize, limit: usize) -> Option<Vec<Message>> {
+    if count_images(messages) == 0 {
+        return None;
+    }
+    let limit = format_size(limit);
+    let mut fitted = messages.to_vec();
+    let mut saved = 0;
+    'messages: for message in &mut fitted {
+        let (content, from_tool) = match message {
+            Message::User(m) => (&mut m.content, false),
+            Message::ToolResult(m) => (&mut m.content, true),
+            _ => continue,
+        };
+        for block in content.iter_mut() {
+            if saved >= excess {
+                break 'messages;
+            }
+            let ContentBlock::Image { data, mime_type } = block else { continue };
+            let note = if from_tool {
+                format!(
+                    "[Image omitted to keep the request within the provider's size limit ({limit}). Read the file \
+                     again to see it scaled to fit.]"
+                )
+            } else {
+                format!("[Image omitted to keep the request within the provider's size limit ({limit}).]")
+            };
+            saved += (data.len() + mime_type.len()).saturating_sub(note.len());
+            *block = ContentBlock::text(note);
+        }
+    }
+    Some(fitted)
 }
 
 /// Without a breakdown of cache writes by retention from the provider, every write used the
@@ -300,6 +435,15 @@ pub async fn check_credentials(client: &reqwest::Client, model: &Model, api_key:
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get("retry-after")?.to_str().ok()?;
     value.trim().parse::<f64>().ok().filter(|secs| *secs >= 0.0).map(Duration::from_secs_f64)
+}
+
+/// A POST of the JSON `body` to `url`, asking for a server-sent event stream.
+fn post_stream(client: &reqwest::Client, url: String, body: Vec<u8>) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
 }
 
 /// Send the request and return the response if it succeeded.
@@ -453,6 +597,7 @@ mod tests {
             tools: &[],
             thinking: ThinkingLevel::Off,
             max_tokens: None,
+            max_request_bytes: None,
             cache_retention: Some(CacheRetention::Long),
         };
         let mut usage = Usage { cache_write: 900, ..Default::default() };
@@ -467,6 +612,84 @@ mod tests {
         let mut short = Usage { cache_write: 900, ..Default::default() };
         attribute_cache_writes(&request, &mut short);
         assert_eq!(short.cache_write_1h, None);
+    }
+
+    fn image_message(tool: bool, base64_len: usize) -> Message {
+        let content = vec![
+            ContentBlock::text("Read image file [image/png]"),
+            ContentBlock::Image { data: "A".repeat(base64_len), mime_type: "image/png".into() },
+        ];
+        if tool {
+            Message::ToolResult(crate::message::ToolResultMessage {
+                tool_call_id: "t1".into(),
+                tool_name: "read".into(),
+                content,
+                is_error: false,
+                details: None,
+                timestamp: 0,
+                duration_ms: None,
+            })
+        } else {
+            Message::User(crate::message::UserMessage::new(content))
+        }
+    }
+
+    #[test]
+    fn requests_over_the_limit_omit_the_oldest_images() {
+        let model = crate::config::builtin_anthropic_models().remove(0);
+        let messages = vec![image_message(false, 300_000), image_message(true, 200_000), image_message(true, 100_000)];
+        let mut request = Request {
+            model: &model,
+            system_prompt: "",
+            messages: &messages,
+            tools: &[],
+            thinking: ThinkingLevel::Off,
+            max_tokens: None,
+            max_request_bytes: None,
+            cache_retention: None,
+        };
+        let (_, size) = encode_body(&request);
+        assert_eq!(size.images, 3);
+        assert!(size.bytes > 600_000);
+
+        // Omitting the oldest image is enough for this limit.
+        request.max_request_bytes = Some(350_000);
+        let (body, size) = encode_body(&request);
+        assert_eq!(size, RequestSize { bytes: body.len(), images: 2 });
+        assert!(size.bytes <= 350_000);
+
+        // This one takes the two oldest; the newest stays.
+        request.max_request_bytes = Some(250_000);
+        let (body, size) = encode_body(&request);
+        assert_eq!(size, RequestSize { bytes: body.len(), images: 1 });
+        assert!(size.bytes <= 250_000);
+        let body = String::from_utf8(body).unwrap();
+        let user_note = "[Image omitted to keep the request within the provider's size limit (244.1KB).]";
+        let tool_note = "(244.1KB). Read the file again to see it scaled to fit.]";
+        assert!(body.contains(user_note) && body.contains(tool_note), "{body:.2000}");
+        assert!(body.contains(&"A".repeat(100_000)) && !body.contains(&"A".repeat(200_000)));
+
+        // A request that cannot fit is sent with every image omitted, for the server to judge.
+        request.max_request_bytes = Some(1000);
+        let (_, size) = encode_body(&request);
+        assert_eq!(size.images, 0);
+    }
+
+    #[test]
+    fn http_413_is_a_request_too_large() {
+        let nginx = "<html><head><title>413 Request Entity Too Large</title></head>\n<body><center><h1>413 Request \
+                     Entity Too Large</h1></center><hr><center>nginx</center></body></html>";
+        let err = ProviderError::from_status(reqwest::StatusCode::PAYLOAD_TOO_LARGE, nginx, None);
+        assert_eq!(err.kind, ErrorKind::RequestTooLarge);
+        assert_eq!(err.message, "HTTP 413: Request Entity Too Large");
+        let anthropic =
+            r#"{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#;
+        let err = ProviderError::from_status(reqwest::StatusCode::PAYLOAD_TOO_LARGE, anthropic, None);
+        assert_eq!(err.kind, ErrorKind::RequestTooLarge);
+        assert_eq!(err.message, "HTTP 413: request_too_large: Request exceeds the maximum size");
+        let token_rate = r#"{"error":{"message":"Request too large for model `m` on tokens per minute (TPM): Limit 6000, Requested 9000","type":"tokens"}}"#;
+        let err = ProviderError::from_status(reqwest::StatusCode::PAYLOAD_TOO_LARGE, token_rate, None);
+        assert_eq!(err.kind, ErrorKind::ContextOverflow);
     }
 
     #[test]

@@ -63,7 +63,8 @@ impl Tool for ReadTool {
             tokio::fs::read(&path).await.map_err(|err| anyhow::anyhow!("Could not read {}: {err}", args.path))?;
 
         if let Some(mime) = crate::images::detect_mime(&bytes) {
-            let prepared = tokio::task::spawn_blocking(move || crate::images::prepare(&bytes)).await?;
+            let max_encoded = ctx.max_image_bytes;
+            let prepared = tokio::task::spawn_blocking(move || crate::images::prepare(&bytes, max_encoded)).await?;
             return Ok(match prepared {
                 Ok(prepared) => {
                     let mut note = format!("Read image file [{mime}]");

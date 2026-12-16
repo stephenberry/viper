@@ -882,6 +882,9 @@ impl App {
                     CompactionReason::Manual => "Compacting context…".into(),
                     CompactionReason::Threshold => "Context is nearly full; compacting…".into(),
                     CompactionReason::Overflow => "Context overflowed; compacting and retrying…".into(),
+                    CompactionReason::RequestTooLarge => {
+                        "Request too large for the provider; compacting and retrying…".into()
+                    }
                 });
             }
             AgentEvent::CompactionEnd { result, error, .. } => {
@@ -899,6 +902,14 @@ impl App {
             AgentEvent::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } => {
                 self.status = Some(format!("Retrying in {:.0}s ({attempt}/{max_attempts})", delay_ms as f64 / 1000.0));
                 self.notice(&format!("{} — retrying ({attempt}/{max_attempts})", sanitize(&error_message)));
+            }
+            AgentEvent::RequestSizeRetry { limit_bytes, error_message } => {
+                self.notice(&format!(
+                    "{} — retrying with images omitted to stay under {} (set maxRequestBytes for this provider \
+                     to skip this)",
+                    sanitize(&error_message),
+                    crate::tools::truncate::format_size(limit_bytes)
+                ));
             }
             // The event carries the full text; previews come from the queue itself so that pastes
             // and attached files stay collapsed.
@@ -982,7 +993,7 @@ impl App {
                     return Ok(());
                 }
                 if let Some(path) = pasted_image_path(&text, self.agent.cwd()) {
-                    match crate::images::load_file(&path) {
+                    match crate::images::load_file(&path, self.agent.max_image_bytes()) {
                         Ok(image) => self.attachments.push(image.block),
                         Err(err) => self.notice = Some(format!("Could not attach {}: {err:#}", path.display())),
                     }
@@ -1242,11 +1253,12 @@ impl App {
     }
 
     fn paste_clipboard_image(&mut self) {
+        let max_encoded = self.agent.max_image_bytes();
         let result = arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.get_image())
             .map_err(anyhow::Error::from)
             .and_then(|image| {
-                crate::images::from_rgba(image.width as u32, image.height as u32, image.bytes.into_owned())
+                crate::images::from_rgba(image.width as u32, image.height as u32, image.bytes.into_owned(), max_encoded)
             });
         match result {
             Ok(image) => self.attachments.push(image.block),
@@ -1325,7 +1337,8 @@ impl App {
             return Ok(());
         }
 
-        let mut attachments = match crate::mentions::attachments(&text, self.agent.cwd()) {
+        let mut attachments = match crate::mentions::attachments(&text, self.agent.cwd(), self.agent.max_image_bytes())
+        {
             Ok(files) => files,
             Err(err) => {
                 self.editor.set_draft(draft);
@@ -2237,7 +2250,7 @@ mod tests {
         let (text, mut user) = pasted_message();
         let file = std::env::temp_dir().join(format!("viper-queued-{}.txt", uuid::Uuid::new_v4().simple()));
         std::fs::write(&file, "contents").unwrap();
-        user.content.push(crate::mentions::attach(&file, "notes.txt").unwrap());
+        user.content.push(crate::mentions::attach(&file, "notes.txt", crate::images::max_encoded_bytes(None)).unwrap());
         std::fs::remove_file(&file).unwrap();
         let draft = queued_draft(&user);
         assert_eq!(draft.text, "look at [pasted 30 lines]please");

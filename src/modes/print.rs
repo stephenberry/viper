@@ -55,14 +55,18 @@ pub async fn run(
                     Ok(line) => write_line(&line),
                     Err(err) => eprintln!("viper: could not serialize event: {err}"),
                 },
-                Output::Text => {
-                    if let AgentEvent::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } = &event {
-                        eprintln!(
-                            "viper: {error_message} (retry {attempt}/{max_attempts} in {:.1}s)",
-                            *delay_ms as f64 / 1000.0
-                        );
-                    }
-                }
+                Output::Text => match &event {
+                    AgentEvent::AutoRetryStart { attempt, max_attempts, delay_ms, error_message } => eprintln!(
+                        "viper: {error_message} (retry {attempt}/{max_attempts} in {:.1}s)",
+                        *delay_ms as f64 / 1000.0
+                    ),
+                    AgentEvent::RequestSizeRetry { limit_bytes, error_message } => eprintln!(
+                        "viper: {error_message} (retrying with images omitted to stay under {}; set maxRequestBytes for \
+                             this provider to skip this)",
+                        crate::tools::truncate::format_size(*limit_bytes)
+                    ),
+                    _ => {}
+                },
             }
         }
     });
