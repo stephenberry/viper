@@ -76,7 +76,12 @@ fn list_models(registry: &ModelRegistry, filter: &str) {
 
 /// Turn positional arguments into initial messages. `@path` arguments attach files to the
 /// first message; other arguments are sent as separate messages in order.
-fn initial_messages(args: &[String], cwd: &Path, stdin: Option<String>) -> Result<Vec<Vec<ContentBlock>>> {
+fn initial_messages(
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<String>,
+    max_image_bytes: usize,
+) -> Result<Vec<Vec<ContentBlock>>> {
     let mut attachments = Vec::new();
     let mut texts = Vec::new();
     for arg in args {
@@ -84,7 +89,7 @@ fn initial_messages(args: &[String], cwd: &Path, stdin: Option<String>) -> Resul
             texts.push(arg.clone());
             continue;
         };
-        attachments.push(mentions::attach(&tools::resolve_path(file, cwd), file)?);
+        attachments.push(mentions::attach(&tools::resolve_path(file, cwd), file, max_image_bytes)?);
     }
     if let Some(stdin) = stdin.filter(|s| !s.trim().is_empty()) {
         attachments.insert(0, ContentBlock::text(stdin));
@@ -217,11 +222,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     } else {
         None
     };
-    let initial = initial_messages(&cli.messages, &cwd, stdin)?;
 
     let setup = AgentSetup { cwd, settings, tools, system_prompt, context_files, skills, skill_warnings };
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
     let agent = Agent::new(setup, registry, model, thinking, session, events_tx)?;
+    let initial = initial_messages(&cli.messages, agent.cwd(), stdin, agent.max_image_bytes())?;
 
     match (cli.mode, cli.print) {
         (Mode::Rpc, _) => modes::rpc::run(agent, events_rx).await,

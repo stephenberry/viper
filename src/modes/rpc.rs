@@ -97,8 +97,10 @@ fn texts(messages: &[UserMessage]) -> Vec<String> {
     messages.iter().map(UserMessage::text).collect()
 }
 
-fn content(message: String, images: Vec<ImageInput>) -> Vec<ContentBlock> {
-    let images = images.into_iter().map(|i| ContentBlock::Image { data: i.data, mime_type: i.mime_type }).collect();
+/// The content of a message, with images over the agent's cap scaled down (see `images::fit_encoded`).
+fn content(agent: &Agent, message: String, images: Vec<ImageInput>) -> Vec<ContentBlock> {
+    let max_encoded = agent.max_image_bytes();
+    let images = images.into_iter().map(|i| crate::images::fit_encoded(i.data, i.mime_type, max_encoded)).collect();
     crate::agent::user_content(&message, images)
 }
 
@@ -193,16 +195,20 @@ fn handle(agent: &Agent, responder: &Responder, id: Option<Value>, name: &str, c
     match command {
         Command::Prompt { message, images, streaming_behavior } => {
             reply(
-                super::expand_skill(agent, content(message, images))
+                super::expand_skill(agent, content(agent, message, images))
                     .and_then(|c| agent.prompt(c, streaming_behavior))
                     .map(|d| Some(json!({"disposition": d}))),
             );
         }
         Command::Steer { message, images } => reply(
-            agent.prompt(content(message, images), Some(QueueMode::Steer)).map(|d| Some(json!({"disposition": d}))),
+            agent
+                .prompt(content(agent, message, images), Some(QueueMode::Steer))
+                .map(|d| Some(json!({"disposition": d}))),
         ),
         Command::FollowUp { message, images } => reply(
-            agent.prompt(content(message, images), Some(QueueMode::FollowUp)).map(|d| Some(json!({"disposition": d}))),
+            agent
+                .prompt(content(agent, message, images), Some(QueueMode::FollowUp))
+                .map(|d| Some(json!({"disposition": d}))),
         ),
         Command::Abort => {
             reply(Ok(Some(json!({"returnedMessages": texts(&agent.abort())}))));

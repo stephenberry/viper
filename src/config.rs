@@ -583,6 +583,10 @@ pub struct Model {
     /// Where the provider reports the key's spend and budget (`budgetUrl`, see `crate::budget`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_url: Option<String>,
+    /// The largest request body, in bytes, the provider accepts (`maxRequestBytes`), for gateways
+    /// behind a proxy that limits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
 }
 
 impl Model {
@@ -610,6 +614,7 @@ impl Model {
             eager_input_streaming: false,
             cache_control: false,
             budget_url: None,
+            max_request_bytes: None,
         }
     }
 
@@ -731,6 +736,7 @@ struct ProviderConfig {
     #[serde(default)]
     headers: BTreeMap<String, String>,
     budget_url: Option<String>,
+    max_request_bytes: Option<u64>,
     #[serde(default)]
     models: Vec<ModelConfig>,
 }
@@ -929,6 +935,7 @@ pub(crate) fn builtin_anthropic_models() -> Vec<Model> {
             eager_input_streaming: true,
             cache_control: true,
             budget_url: None,
+            max_request_bytes: None,
         })
         .collect()
 }
@@ -955,6 +962,7 @@ fn provider_connection(provider_name: &str, provider: &ProviderConfig) -> Option
         auth_header: provider.auth_header.unwrap_or(AuthHeader::Bearer),
         headers: provider.headers.iter().map(|(k, v)| (k.clone(), ConfigValue::parse(v))).collect(),
         budget_url: provider.budget_url.clone(),
+        max_request_bytes: provider.max_request_bytes,
         ..Model::connection(provider_name, base_url)
     })
 }
@@ -1025,6 +1033,7 @@ fn resolve_custom_model(provider_name: &str, provider: &ProviderConfig, config: 
         // Known Claude models, and anything on the Anthropic Messages API, cache unless told not to.
         cache_control: config.cache_control.unwrap_or(inherited.is_some() || api == Api::AnthropicMessages),
         budget_url: provider.budget_url.clone(),
+        max_request_bytes: provider.max_request_bytes,
     })
 }
 
@@ -1067,6 +1076,9 @@ impl ModelRegistry {
                         model.headers.extend(provider.headers.iter().map(|(k, v)| (k.clone(), ConfigValue::parse(v))));
                         if provider.budget_url.is_some() {
                             model.budget_url.clone_from(&provider.budget_url);
+                        }
+                        if provider.max_request_bytes.is_some() {
+                            model.max_request_bytes = provider.max_request_bytes;
                         }
                     }
                     continue;
@@ -1463,6 +1475,25 @@ mod tests {
         assert_eq!(ids, ["us.anthropic.claude-sonnet-5-5", "gpt-5"]);
         let err = registry.find("gw/us.anthropic.claude-sonnet-5").unwrap_err();
         assert!(err.to_string().contains("older than Claude 5.5"), "{err}");
+    }
+
+    #[test]
+    fn max_request_bytes_applies_to_every_model_of_its_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{"providers": {
+                "gw": {"baseUrl": "https://gw", "maxRequestBytes": 1000000, "models": [{"id": "a"}, {"id": "b"}]},
+                "anthropic": {"maxRequestBytes": 2000000}
+            }}"#,
+        )
+        .unwrap();
+        let registry = ModelRegistry::load_models(&path).unwrap();
+        for model in registry.all() {
+            let expected = if model.provider == "gw" { 1_000_000 } else { 2_000_000 };
+            assert_eq!(model.max_request_bytes, Some(expected), "{}", model.key());
+        }
     }
 
     #[test]

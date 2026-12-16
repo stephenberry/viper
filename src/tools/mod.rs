@@ -59,6 +59,8 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
     pub shell: shell::ShellConfig,
+    /// The largest base64 payload of an image a tool returns (see `images::max_encoded_bytes`).
+    pub max_image_bytes: usize,
 }
 
 #[async_trait]
@@ -125,7 +127,12 @@ pub(crate) mod tests_support {
     use super::*;
 
     pub fn context(cwd: &Path) -> ToolContext {
-        ToolContext { cwd: cwd.to_path_buf(), cancel: CancellationToken::new(), shell: ShellConfig::resolve(None) }
+        ToolContext {
+            cwd: cwd.to_path_buf(),
+            cancel: CancellationToken::new(),
+            shell: ShellConfig::resolve(None),
+            max_image_bytes: crate::images::max_encoded_bytes(None),
+        }
     }
 
     pub fn noop() -> UpdateFn {
