@@ -171,6 +171,6 @@ Setting a size also turns auto-compaction back on. `compaction.autoCompactWindow
 
 ## Tool output
 
-`read` and `bash` output is cut at 2000 lines or 50KB. `bash` keeps the end and saves the full output to a temp file whose path is given to the model. `grep`, `find`, and `ls` stop at 100 matches, 1000 results, and 500 entries respectively (the model can raise this with `limit`), or 50KB. Consecutive read-only calls (`read`, `grep`, `find`, `ls`) run concurrently.
+`read` and `bash` output is cut at 2000 lines or 50KB. `bash` keeps the end and saves the full output to a temp file whose path is given to the model. `grep`, `find`, and `ls` stop at 100 matches, 1000 results, and 500 entries respectively (the model can raise this with `limit`), or 50KB. `grep` and `find` stay on one filesystem and stop after 30 seconds, returning what they found. Consecutive read-only calls (`read`, `grep`, `find`, `ls`) run concurrently.
 
 `toolOutputLines` sets how many lines of each tool's output the interactive UI shows.

@@ -1,8 +1,10 @@
+use std::path::Path;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::listing::{GlobFilter, listing_text, walker};
+use super::listing::{GlobFilter, WALK_TIME_LIMIT, WalkBudget, empty_text, listing_text, walker};
 use super::path::resolve_path;
 use super::truncate::DEFAULT_MAX_BYTES;
 use super::{Tool, ToolContext, ToolOutput, UpdateFn, parse_args};
@@ -27,8 +29,10 @@ impl Tool for FindTool {
     fn description(&self) -> String {
         format!(
             "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects \
-             .gitignore. Output is truncated to {DEFAULT_LIMIT} results or {}KB (whichever is hit first).",
-            DEFAULT_MAX_BYTES / 1024
+             .gitignore and stays on one filesystem. Output is truncated to {DEFAULT_LIMIT} results or {}KB (whichever \
+             is hit first). The search stops after {}s and returns what it found.",
+            DEFAULT_MAX_BYTES / 1024,
+            WALK_TIME_LIMIT.as_secs()
         )
     }
 
@@ -49,6 +53,10 @@ impl Tool for FindTool {
         "Find files by glob pattern (respects .gitignore)"
     }
 
+    fn guidelines(&self) -> &'static [&'static str] {
+        &["Use find to locate files instead of running find or ls -R through bash."]
+    }
+
     fn read_only(&self) -> bool {
         true
     }
@@ -61,46 +69,71 @@ impl Tool for FindTool {
         }
         let glob = GlobFilter::new(&args.pattern)?;
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).max(1);
-        let cancel = ctx.cancel.clone();
-
-        let (results, limit_reached) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<String>, bool)> {
-            let mut results = Vec::new();
-            for entry in walker(&root) {
-                if cancel.is_cancelled() {
-                    anyhow::bail!("Operation aborted");
-                }
-                let Ok(entry) = entry else { continue };
-                let Ok(relative) = entry.path().strip_prefix(&root) else { continue };
-                if relative.as_os_str().is_empty() || !glob.matches(relative) {
-                    continue;
-                }
-                if results.len() >= limit {
-                    return Ok((results, true));
-                }
-                let mut display = relative.to_string_lossy().replace('\\', "/");
-                if entry.file_type().is_some_and(|t| t.is_dir()) {
-                    display.push('/');
-                }
-                results.push(display);
-            }
-            Ok((results, false))
-        })
-        .await??;
-
-        if results.is_empty() {
-            return Ok(ToolOutput::text("No files found matching pattern"));
-        }
-        let notes =
-            Vec::from_iter(limit_reached.then(|| {
-                format!("{limit} results limit reached. Use limit={} for more, or refine pattern", limit * 2)
-            }));
-        Ok(ToolOutput::text(listing_text(&results, notes))
-            .with_details(json!({"count": results.len(), "limitReached": limit_reached})))
+        let budget = WalkBudget::new(ctx.cancel.clone(), WALK_TIME_LIMIT);
+        let found = tokio::task::spawn_blocking(move || search(&root, &glob, limit, budget)).await??;
+        Ok(found.output(limit))
     }
+}
+
+struct Found {
+    results: Vec<String>,
+    limit_reached: bool,
+    /// Set when the walk ran out of time; tells the model its results are partial.
+    exhausted_note: Option<String>,
+}
+
+impl Found {
+    fn output(self, limit: usize) -> ToolOutput {
+        let mut notes = Vec::new();
+        if self.limit_reached {
+            notes.push(format!("{limit} results limit reached. Use limit={} for more, or refine pattern", limit * 2));
+        }
+        let details = json!({
+            "count": self.results.len(),
+            "limitReached": self.limit_reached,
+            "timedOut": self.exhausted_note.is_some(),
+        });
+        notes.extend(self.exhausted_note);
+        let text = if self.results.is_empty() {
+            empty_text("No files found matching pattern", &notes)
+        } else {
+            listing_text(&self.results, notes)
+        };
+        ToolOutput::text(text).with_details(details)
+    }
+}
+
+fn search(root: &Path, glob: &GlobFilter, limit: usize, budget: WalkBudget) -> anyhow::Result<Found> {
+    let mut found = Found { results: Vec::new(), limit_reached: false, exhausted_note: None };
+    for entry in walker(root) {
+        if budget.exhausted()? {
+            found.exhausted_note = Some(budget.exhausted_note());
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let Ok(relative) = entry.path().strip_prefix(root) else { continue };
+        if relative.as_os_str().is_empty() || !glob.matches(relative) {
+            continue;
+        }
+        if found.results.len() >= limit {
+            found.limit_reached = true;
+            break;
+        }
+        let mut display = relative.to_string_lossy().replace('\\', "/");
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            display.push('/');
+        }
+        found.results.push(display);
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
     use crate::tools::tests_support::{context, noop};
 
@@ -117,5 +150,19 @@ mod tests {
         assert_eq!(crate::message::content_text(&out.content), "src/a.rs\nsrc/nested/b.rs");
         let out = FindTool.execute(&ctx, json!({"pattern": "src/*/b.rs"}), noop()).await.unwrap();
         assert_eq!(crate::message::content_text(&out.content), "src/nested/b.rs");
+    }
+
+    #[test]
+    fn reports_a_walk_that_ran_out_of_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "").unwrap();
+        let glob = GlobFilter::new("*.rs").unwrap();
+        let budget = WalkBudget::new(CancellationToken::new(), Duration::ZERO);
+        let out = search(dir.path(), &glob, DEFAULT_LIMIT, budget).unwrap().output(DEFAULT_LIMIT);
+        assert_eq!(
+            crate::message::content_text(&out.content),
+            "No files found matching pattern\n\n[Search stopped after 0s, so results are incomplete. Search a narrower path]"
+        );
+        assert_eq!(out.details.unwrap()["timedOut"], true);
     }
 }

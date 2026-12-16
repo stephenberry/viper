@@ -1,12 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
-use super::listing::{GlobFilter, listing_text, walker};
+use super::listing::{GlobFilter, WALK_TIME_LIMIT, WalkBudget, empty_text, listing_text, walker};
 use super::path::resolve_path;
 use super::truncate::{DEFAULT_MAX_BYTES, GREP_MAX_LINE_CHARS, truncate_line};
 use super::{Tool, ToolContext, ToolOutput, UpdateFn, parse_args};
@@ -43,6 +42,29 @@ struct SearchResult {
     matches: usize,
     limit_reached: bool,
     lines_truncated: bool,
+    /// Set when the walk ran out of time; tells the model its results are partial.
+    exhausted_note: Option<String>,
+}
+
+impl SearchResult {
+    fn output(self, limit: usize) -> ToolOutput {
+        let mut notes = Vec::new();
+        if self.limit_reached {
+            notes.push(format!("{limit} matches limit reached. Use limit={} for more, or refine pattern", limit * 2));
+        }
+        if self.lines_truncated {
+            notes.push(format!("Some lines truncated to {GREP_MAX_LINE_CHARS} chars. Use read to see full lines"));
+        }
+        let details = json!({
+            "matches": self.matches,
+            "limitReached": self.limit_reached,
+            "timedOut": self.exhausted_note.is_some(),
+        });
+        notes.extend(self.exhausted_note);
+        let text =
+            if self.matches == 0 { empty_text("No matches found", &notes) } else { listing_text(&self.lines, notes) };
+        ToolOutput::text(text).with_details(details)
+    }
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -90,22 +112,29 @@ fn search_file(search: &Search, file: &Path, display: &str, result: &mut SearchR
     }
 }
 
-fn run(search: Search, root: PathBuf, cancel: CancellationToken) -> anyhow::Result<SearchResult> {
-    let mut result = SearchResult { lines: Vec::new(), matches: 0, limit_reached: false, lines_truncated: false };
+fn run(search: Search, root: &Path, budget: WalkBudget) -> anyhow::Result<SearchResult> {
+    let mut result = SearchResult {
+        lines: Vec::new(),
+        matches: 0,
+        limit_reached: false,
+        lines_truncated: false,
+        exhausted_note: None,
+    };
     if root.is_file() {
         let display = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        search_file(&search, &root, &display, &mut result);
+        search_file(&search, root, &display, &mut result);
         return Ok(result);
     }
-    for entry in walker(&root) {
-        if cancel.is_cancelled() {
-            anyhow::bail!("Operation aborted");
+    for entry in walker(root) {
+        if budget.exhausted()? {
+            result.exhausted_note = Some(budget.exhausted_note());
+            break;
         }
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+        let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
         if let Some(glob) = &search.glob
             && !glob.matches(relative)
         {
@@ -128,9 +157,11 @@ impl Tool for GrepTool {
     fn description(&self) -> String {
         format!(
             "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects \
-             .gitignore. Output is truncated to {DEFAULT_LIMIT} matches or {}KB (whichever is hit first). Long lines \
-             are truncated to {GREP_MAX_LINE_CHARS} chars.",
-            DEFAULT_MAX_BYTES / 1024
+             .gitignore and stays on one filesystem. Output is truncated to {DEFAULT_LIMIT} matches or {}KB (whichever \
+             is hit first). Long lines are truncated to {GREP_MAX_LINE_CHARS} chars. A directory search stops after \
+             {}s and returns what it found.",
+            DEFAULT_MAX_BYTES / 1024,
+            WALK_TIME_LIMIT.as_secs()
         )
     }
 
@@ -155,6 +186,10 @@ impl Tool for GrepTool {
         "Search file contents for patterns (respects .gitignore)"
     }
 
+    fn guidelines(&self) -> &'static [&'static str] {
+        &["Use grep to search file contents instead of running grep or rg through bash."]
+    }
+
     fn read_only(&self) -> bool {
         true
     }
@@ -177,26 +212,18 @@ impl Tool for GrepTool {
             limit,
             glob: args.glob.as_deref().map(GlobFilter::new).transpose()?,
         };
-        let cancel = ctx.cancel.clone();
-        let result = tokio::task::spawn_blocking(move || run(search, root, cancel)).await??;
-
-        if result.matches == 0 {
-            return Ok(ToolOutput::text("No matches found"));
-        }
-        let mut notes = Vec::new();
-        if result.limit_reached {
-            notes.push(format!("{limit} matches limit reached. Use limit={} for more, or refine pattern", limit * 2));
-        }
-        if result.lines_truncated {
-            notes.push(format!("Some lines truncated to {GREP_MAX_LINE_CHARS} chars. Use read to see full lines"));
-        }
-        Ok(ToolOutput::text(listing_text(&result.lines, notes))
-            .with_details(json!({"matches": result.matches, "limitReached": result.limit_reached})))
+        let budget = WalkBudget::new(ctx.cancel.clone(), WALK_TIME_LIMIT);
+        let result = tokio::task::spawn_blocking(move || run(search, &root, budget)).await??;
+        Ok(result.output(limit))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
     use crate::tools::tests_support::{context, noop};
 
@@ -222,5 +249,19 @@ mod tests {
         let out = GrepTool.execute(&context(dir.path()), json!({"pattern": "x", "limit": 2}), noop()).await.unwrap();
         let text = crate::message::content_text(&out.content);
         assert!(text.starts_with("a.txt:1: x\na.txt:2: x\n\n[2 matches limit reached"));
+    }
+
+    #[test]
+    fn reports_a_walk_that_ran_out_of_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let search = Search { regex: Regex::new("x").unwrap(), context: 0, limit: DEFAULT_LIMIT, glob: None };
+        let budget = WalkBudget::new(CancellationToken::new(), Duration::ZERO);
+        let out = run(search, dir.path(), budget).unwrap().output(DEFAULT_LIMIT);
+        assert_eq!(
+            crate::message::content_text(&out.content),
+            "No matches found\n\n[Search stopped after 0s, so results are incomplete. Search a narrower path]"
+        );
+        assert_eq!(out.details.unwrap()["timedOut"], true);
     }
 }

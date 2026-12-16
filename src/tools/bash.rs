@@ -45,7 +45,7 @@ impl Tool for BashTool {
     }
 
     fn snippet(&self) -> &'static str {
-        "Execute bash commands (ls, grep, find, etc.)"
+        "Execute bash commands (builds, tests, git, etc.)"
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value, update: UpdateFn) -> anyhow::Result<ToolOutput> {
