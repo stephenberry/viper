@@ -93,6 +93,7 @@ Type `!command` to run a shell command and share its output with the model, or `
 | `/cache long\|short` | Keep the prompt cache for an hour (`long`, the default) or 5 minutes (`short`); `1h` and `5m` also work. Bare `/cache` shows the current setting |
 | `/budget [provider]` | Show a provider's spend and remaining budget (by default the current model's provider) |
 | `/login <provider>` | Save a provider's base URL and API key |
+| `/logout [provider]` | Delete the API keys saved by `/login`, for one provider or all of them |
 | `/sync-models <provider>` | Add a provider's new server models to `models.json` |
 | `/skill:name` | Load a skill explicitly |
 | `/copy` | Copy the last response to the clipboard |

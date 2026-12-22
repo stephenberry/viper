@@ -15,6 +15,8 @@ viper keeps everything in `~/.viper` (override with `VIPER_DIR`):
 
 `/login <provider>` asks for the provider's base URL and API key, checks the key by listing the server's models, and saves the key to `auth.json` (mode 0600) and the URL to `models.json`. A key the server rejects is not saved. Logging in also removes any plaintext `apiKey` for that provider from `models.json`. Without any key, the interactive UI still starts so you can run `/login`.
 
+`/logout` deletes every key saved by `/login`, for example when you finish on a computer account you share, and `/logout <provider>` deletes only that provider's. Either also stops using a matching key given with `--api-key`. Base URLs and models stay in `models.json`. Keys set in the environment or in `models.json` are not touched; `/logout` lists any that viper can still use. Other viper sessions that are already running keep a deleted key until they exit.
+
 viper looks for a provider's key in this order:
 
 1. `--api-key`
