@@ -174,7 +174,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         },
     };
     if let Some(key) = &cli.api_key {
-        registry.set_api_key(&model.provider, ConfigValue::Literal(key.clone()));
+        registry.override_api_key(&model.provider, key);
         model.api_key = Some(ConfigValue::Literal(key.clone()));
     }
     if let Err(err) = crate::config::ensure_credentials(&model) {

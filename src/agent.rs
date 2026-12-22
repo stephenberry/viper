@@ -148,7 +148,7 @@ pub struct AgentSetup {
 }
 
 struct State {
-    /// Configured models; replaced when credentials change (`/login`).
+    /// Configured models; replaced when credentials change (`/login`, `/logout`).
     registry: Arc<ModelRegistry>,
     model: Model,
     thinking: ThinkingLevel,
@@ -459,13 +459,23 @@ impl Agent {
         self.state().registry.clone()
     }
 
-    /// Replace the configured models (after `/login`). The current model is refreshed from the
-    /// new registry so it uses the new base URL and key.
+    /// Replace the configured models (after `/login` or `/logout`). The current model is refreshed
+    /// from the new registry so it uses the new base URL and key. If it is no longer configured,
+    /// it still follows its provider's connection, so a deleted key is never kept in use and a new
+    /// one is never sent to the old server. Without its provider it has no key.
     pub fn set_registry(&self, registry: ModelRegistry) {
         let mut state = self.state();
         let key = state.model.key();
-        if let Some(model) = registry.all().iter().find(|m| m.key() == key) {
-            state.model = model.clone();
+        match registry.all().iter().find(|m| m.key() == key) {
+            Some(model) => state.model = model.clone(),
+            None => match registry.provider_model(&state.model.provider) {
+                Some(provider) => {
+                    state.model.base_url.clone_from(&provider.base_url);
+                    state.model.auth_header = provider.auth_header;
+                    state.model.api_key.clone_from(&provider.api_key);
+                }
+                None => state.model.api_key = None,
+            },
         }
         state.registry = Arc::new(registry);
     }
@@ -574,6 +584,11 @@ impl Agent {
             Some(Busy::Compacting) => bail!("compaction is in progress"),
             Some(Busy::Bash) => bail!("a command is running"),
         }
+    }
+
+    /// Fail when a run, a compaction, or a command is in progress.
+    pub fn ensure_idle(&self) -> Result<()> {
+        Self::require_idle(&self.state())
     }
 
     /// Start a new session, saved to disk only if the current one is.
@@ -1297,7 +1312,7 @@ pub fn user_content(text: &str, images: Vec<ContentBlock>) -> Vec<ContentBlock> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Api, ConfigValue, Reasoning, builtin_anthropic_models};
+    use crate::config::{Api, AuthHeader, ConfigValue, Reasoning, builtin_anthropic_models};
     use crate::testing::{MockResponse, MockServer};
     use serde_json::json;
 
@@ -1412,6 +1427,37 @@ mod tests {
             }
             Ok(ToolOutput::text("waited"))
         }
+    }
+
+    #[test]
+    fn replacing_the_registry_updates_the_current_models_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = model("http://unused", Api::AnthropicMessages);
+        let (agent, _rx) = agent(current.clone(), dir.path());
+        assert!(agent.model().api_key.is_some());
+
+        let logged_out = Model { api_key: None, ..current.clone() };
+        agent.set_registry(ModelRegistry::from_models(vec![logged_out]));
+        assert_eq!(agent.model().api_key, None);
+
+        // The current model is no longer configured, but its provider is, at a new server.
+        let key = Some(ConfigValue::Literal("new-key".into()));
+        let sibling = Model {
+            id: "sibling".into(),
+            base_url: "http://new".into(),
+            auth_header: AuthHeader::Bearer,
+            api_key: key.clone(),
+            ..current.clone()
+        };
+        assert_ne!(current.auth_header, sibling.auth_header);
+        agent.set_registry(ModelRegistry::from_models(vec![sibling]));
+        let model = agent.model();
+        assert_eq!((model.id, model.api_key), (current.id, key));
+        assert_eq!((model.base_url.as_str(), model.auth_header), ("http://new", AuthHeader::Bearer));
+
+        // Neither is configured.
+        agent.set_registry(ModelRegistry::from_models(Vec::new()));
+        assert_eq!(agent.model().api_key, None);
     }
 
     #[test]

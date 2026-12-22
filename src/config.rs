@@ -49,11 +49,7 @@ pub fn project_settings_path(cwd: &Path) -> PathBuf {
 /// Record a `/login` in models.json: set the provider's base URL (`None` leaves it alone) and
 /// remove a literal `apiKey`, since auth.json now holds the key. `$VAR` and `!command` keys are
 /// left as they are.
-pub fn save_login(provider: &str, base_url: Option<&str>) -> Result<()> {
-    save_login_to(&models_path(), provider, base_url)
-}
-
-fn save_login_to(path: &Path, provider: &str, base_url: Option<&str>) -> Result<()> {
+pub fn save_login_to(path: &Path, provider: &str, base_url: Option<&str>) -> Result<()> {
     update_json_object(path, |root| {
         let providers = object_entry(root, "providers")?;
         let entry = object_entry(providers, provider)?;
@@ -1044,12 +1040,29 @@ pub struct ModelRegistry {
     /// Connection settings of models.json providers with no models yet (see `Model::connection`),
     /// so `/login` and `/sync-models` can reach them. They are never offered as models.
     connections: Vec<Model>,
+    /// The provider and key of `--api-key`, which outlive a reload.
+    key_override: Option<(String, String)>,
 }
 
 impl ModelRegistry {
     pub fn load() -> Result<ModelRegistry> {
         let mut registry = ModelRegistry::load_models(&models_path())?;
         registry.apply_auth(&crate::auth::AuthStore::load()?);
+        Ok(registry)
+    }
+
+    /// The models as configured now, keeping this registry's `--api-key` override.
+    pub fn reload(&self) -> Result<ModelRegistry> {
+        self.reload_from(&models_path(), &crate::auth::AuthStore::load()?)
+    }
+
+    /// [`ModelRegistry::reload`] from the models.json at `path`, with the keys in `auth`.
+    pub fn reload_from(&self, path: &Path, auth: &crate::auth::AuthStore) -> Result<ModelRegistry> {
+        let mut registry = ModelRegistry::load_models(path)?;
+        registry.apply_auth(auth);
+        if let Some((provider, key)) = &self.key_override {
+            registry.override_api_key(provider, key);
+        }
         Ok(registry)
     }
 
@@ -1099,7 +1112,7 @@ impl ModelRegistry {
             }
         }
         models.retain(|model| !is_unsupported_claude_model(&model.id));
-        Ok(ModelRegistry { models, connections })
+        Ok(ModelRegistry { models, connections, key_override: None })
     }
 
     /// Use keys saved by `/login`; they take precedence over `apiKey` in models.json.
@@ -1129,13 +1142,33 @@ impl ModelRegistry {
 
     #[cfg(test)]
     pub fn from_models(models: Vec<Model>) -> ModelRegistry {
-        ModelRegistry { models, connections: Vec::new() }
+        ModelRegistry { models, connections: Vec::new(), key_override: None }
     }
 
-    /// Use `source` for every model of `provider`.
-    pub fn set_api_key(&mut self, provider: &str, source: ConfigValue) {
+    /// Use `key` for every model of `provider` in place of the configured key (`--api-key`).
+    pub fn override_api_key(&mut self, provider: &str, key: &str) {
         for model in self.models.iter_mut().chain(&mut self.connections).filter(|m| m.provider == provider) {
-            model.api_key = Some(source.clone());
+            model.api_key = Some(ConfigValue::Literal(key.to_string()));
+        }
+        self.key_override = Some((provider.to_string(), key.to_string()));
+    }
+
+    /// Forget the `--api-key` override if it is for `provider`, or whichever it is for when
+    /// `None`, and return its provider. Models use the key until the registry is reloaded.
+    pub fn forget_key_override(&mut self, provider: Option<&str>) -> Option<String> {
+        let forgotten = self.key_override.take_if(|(name, _)| provider.is_none_or(|provider| provider == name));
+        forgotten.map(|(name, _)| name)
+    }
+
+    /// Drop the keys held in memory for `provider`, or for every provider when `None`. Keys read
+    /// from the environment or a command when needed are left alone.
+    pub fn drop_literal_keys(&mut self, provider: Option<&str>) {
+        for model in self.models.iter_mut().chain(&mut self.connections) {
+            if provider.is_none_or(|provider| provider == model.provider)
+                && matches!(model.api_key, Some(ConfigValue::Literal(_)))
+            {
+                model.api_key = None;
+            }
         }
     }
 

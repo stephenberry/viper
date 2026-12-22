@@ -27,9 +27,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::agent::{Agent, AgentEvent, Busy, CompactionReason, QueueMode};
-use crate::auth::{AuthStore, auth_path};
+use crate::auth::auth_path;
 use crate::config::{
-    CacheRetention, Model, ModelRegistry, Settings, ThinkingLevel, has_credentials, parse_auto_compact_window,
+    CacheRetention, Model, ModelRegistry, Settings, ThinkingLevel, has_credentials, models_path,
+    parse_auto_compact_window,
 };
 use crate::message::{BashExecutionMessage, ContentBlock, Message, StopReason, UserMessage};
 use crate::model_sync::SyncReport;
@@ -55,6 +56,7 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("autocompact", "Set when auto-compaction runs: /autocompact <size>|auto|off|on", false),
     ("cache", "Set how long the prompt cache lasts: /cache long|short", false),
     ("login", "Save a provider's base URL and API key: /login <provider>", true),
+    ("logout", "Delete saved API keys: /logout [provider]", false),
     ("sync-models", "Add a provider's new server models to models.json: /sync-models <provider>", true),
     ("copy", "Copy the last response to the clipboard", false),
     ("hotkeys", "Show keyboard shortcuts", false),
@@ -182,6 +184,8 @@ struct App {
     /// Previews of the queued steering and follow-up messages.
     queued: (Vec<String>, Vec<String>),
     overlay: Option<Overlay>,
+    /// Logins whose key is being checked, each of which may still save it (`finish_login`).
+    checking_logins: usize,
     /// Providers whose models were synced this session; opening the model selector syncs each
     /// of the others once.
     synced_providers: HashSet<String>,
@@ -397,6 +401,7 @@ impl App {
             bash_live: None,
             queued: (Vec::new(), Vec::new()),
             overlay: None,
+            checking_logins: 0,
             synced_providers: HashSet::new(),
             suggestion: 0,
             notice: None,
@@ -1456,6 +1461,7 @@ impl App {
             "autocompact" => self.autocompact(args)?,
             "cache" => self.cache_retention(args)?,
             "login" => self.start_login(args),
+            "logout" => self.logout(args)?,
             "sync-models" => self.sync_models(args)?,
             "budget" => self.check_budget(args)?,
             "copy" => match self.agent.last_assistant_text() {
@@ -1655,7 +1661,7 @@ impl App {
         if !background {
             self.notice = None;
         }
-        match result.and_then(|report| Ok((report, ModelRegistry::load()?))) {
+        match result.and_then(|report| Ok((report, self.agent.registry().reload()?))) {
             Ok((report, registry)) => {
                 self.agent.set_registry(registry);
                 self.refresh_model_selector();
@@ -1663,7 +1669,8 @@ impl App {
                 let report = if background { SyncReport { unlisted: Vec::new(), ..report } } else { report };
                 self.notice(&report.describe(provider));
                 // Still on a model without a key: offer the models that can be used now.
-                if self.overlay.is_none() && !has_credentials(&self.agent.model()) {
+                let usable = !self.agent.registry().available().is_empty();
+                if self.overlay.is_none() && usable && !has_credentials(&self.agent.model()) {
                     self.open_model_selector();
                 }
             }
@@ -1737,6 +1744,7 @@ impl App {
         template.base_url = base_url.clone();
         let save_url = (previous_url.as_deref() != Some(base_url.as_str())).then(|| base_url.clone());
         self.notice = Some(format!("Checking the key with {base_url}…"));
+        self.checking_logins += 1;
         let (client, tx) = (self.agent.http_client().clone(), self.app_tx.clone());
         tokio::spawn(async move {
             let check = crate::provider::check_credentials(&client, &template, &value).await;
@@ -1747,6 +1755,7 @@ impl App {
 
     /// Save a checked login to auth.json and models.json and start using it.
     fn finish_login(&mut self, login: CheckedLogin) {
+        self.checking_logins -= 1;
         self.notice = None;
         let outcome = match &login.check {
             CredentialCheck::Rejected(message) => {
@@ -1756,13 +1765,14 @@ impl App {
             CredentialCheck::Accepted(count) => format!("the server lists {count} models"),
             CredentialCheck::Unverified(reason) => format!("the key could not be verified ({reason})"),
         };
-        let saved = (|| -> Result<ModelRegistry> {
-            let mut auth = AuthStore::load()?;
-            auth.set_api_key(&login.provider, &login.key);
-            auth.save()?;
-            crate::config::save_login(&login.provider, login.save_url.as_deref())?;
-            ModelRegistry::load()
-        })();
+        let saved = crate::auth::login(
+            &auth_path(),
+            &models_path(),
+            &self.agent.registry(),
+            &login.provider,
+            &login.key,
+            login.save_url.as_deref(),
+        );
         let registry = match saved {
             Ok(registry) => registry,
             Err(err) => {
@@ -1805,6 +1815,54 @@ impl App {
             self.spawn_model_sync(&login.provider, SyncTrigger::Requested);
         }
         self.refresh_footer();
+    }
+
+    /// `/logout [provider]`: delete the API keys saved by `/login`, for one provider or all of
+    /// them, and stop using them in this session.
+    fn logout(&mut self, args: &str) -> Result<()> {
+        let provider = Some(args.trim()).filter(|name| !name.is_empty());
+        if provider.is_some_and(|name| name.contains(char::is_whitespace)) {
+            bail!("Usage: /logout [provider]");
+        }
+        // A run holds the key for its requests, and a login being checked would save its key again.
+        self.agent.ensure_idle()?;
+        if self.checking_logins > 0 {
+            bail!("a login is still being checked; try again when it finishes");
+        }
+
+        let logout = crate::auth::logout(&auth_path(), &models_path(), &self.agent.registry(), provider)
+            .context("Not logged out; the saved keys are unchanged")?;
+        let remaining = remaining_keys(&logout.registry, provider);
+        self.agent.set_registry(logout.registry);
+
+        let path = crate::util::tildify(&auth_path());
+        let mut text = match (logout.removed.is_empty(), provider) {
+            (false, _) => format!("Logged out of {}: deleted from {path}.", logout.removed.join(", ")),
+            (true, Some(name)) => format!("No API key is saved for {name} in {path}."),
+            (true, None) => format!("No API keys are saved in {path}."),
+        };
+        if let Some(name) = logout.forgotten_override {
+            text.push_str(&format!(" Stopped using the --api-key key for {name}."));
+        }
+        let model = self.agent.model();
+        if !has_credentials(&model) {
+            text.push_str(&format!(" Use /login {} to add a key", model.provider));
+            let others = !self.agent.registry().available().is_empty();
+            text.push_str(if others { ", or /model to choose another model." } else { "." });
+        }
+        self.notice(&text);
+        if !remaining.is_empty() {
+            self.warning(&format!(
+                "viper can still use keys set outside /login: {}. Remove them from the environment or models.json to \
+                 stop using them.",
+                remaining.join(", ")
+            ));
+        }
+        if let Some(err) = logout.models_error {
+            self.warning(&format!("could not check for keys set in the environment or models.json: {err:#}"));
+        }
+        self.refresh_footer();
+        Ok(())
     }
 
     fn show_session(&mut self) {
@@ -2014,6 +2072,20 @@ impl App {
         lines.push(Line::plain(dim("esc interrupt · shift+tab thinking · ctrl+l model")));
         self.commit(lines);
     }
+}
+
+/// The keys `registry` can use, as `provider (source)`, for `provider` or for every provider.
+/// After a logout these are the ones set in the environment or models.json, which `/logout` leaves
+/// alone.
+fn remaining_keys(registry: &ModelRegistry, provider: Option<&str>) -> Vec<String> {
+    registry
+        .providers()
+        .into_iter()
+        .filter(|name| provider.is_none_or(|provider| provider == *name))
+        .filter_map(|name| registry.provider_model(name))
+        .filter(|model| has_credentials(model))
+        .filter_map(|model| Some(format!("{} ({})", model.provider, model.api_key.as_ref()?.describe())))
+        .collect()
 }
 
 /// The last lines of a running command's output, under its header.
@@ -2226,6 +2298,21 @@ mod tests {
         lines.push(history_line(&broken).unwrap());
         lines.push("not json".into());
         assert_eq!(parse_history(&lines.join("\n")), vec![Draft::plain("plain"), draft]);
+    }
+
+    #[test]
+    fn logout_reports_keys_it_does_not_manage() {
+        use crate::config::ConfigValue;
+        let model = |provider: &str, api_key| Model { api_key, ..Model::connection(provider, "http://unused") };
+        let registry = ModelRegistry::from_models(vec![
+            model("command", Some(ConfigValue::Command("pass show gw".into()))),
+            model("literal", Some(ConfigValue::Literal("sk-secret".into()))),
+            model("logged-out", None),
+            model("unset", Some(ConfigValue::Env("VIPER_TEST_UNSET_KEY".into()))),
+        ]);
+        assert_eq!(remaining_keys(&registry, None), ["command (!pass show gw)", "literal (literal key)"]);
+        assert_eq!(remaining_keys(&registry, Some("literal")), ["literal (literal key)"]);
+        assert_eq!(remaining_keys(&registry, Some("logged-out")), Vec::<String>::new());
     }
 
     fn pasted_message() -> (String, UserMessage) {
